@@ -289,6 +289,117 @@ class NewFeaturesTest(unittest.TestCase):
             # Proves all 300 reads across Pass 1 + Pass 2 backfill are distinct
             self.assertEqual(int(run_rows[0]["N_LANES"]), 300)
 
+    def test_cram_full_subsampled_and_empty(self):
+        with tempfile.TemporaryDirectory(prefix="qrs-cram-") as tmp:
+            root = Path(tmp)
+            ref = root / "ref.fa"
+            sam = root / "cram_in.sam"
+            cram = root / "cram_in.cram"
+
+            chr1_seq = ("ACGTACGTAC" * 500)  # 5000 bp, GC = 0.5
+            chr2_seq = ("GGCCGGCCGG" * 500)  # 5000 bp, GC = 1.0
+            chrM_seq = ("ATATATATAT" * 100)  # 1000 bp, non-canonical
+            ref.write_text(
+                f">chr1\n{chr1_seq}\n>chr2\n{chr2_seq}\n>chrM\n{chrM_seq}\n"
+            )
+            subprocess.run([samtools_bin(), "faidx", str(ref)],
+                           check=True, capture_output=True)
+
+            header = [
+                "@HD\tVN:1.6\tSO:coordinate",
+                f"@SQ\tSN:chr1\tLN:{len(chr1_seq)}",
+                f"@SQ\tSN:chr2\tLN:{len(chr2_seq)}",
+                f"@SQ\tSN:chrM\tLN:{len(chrM_seq)}",
+                "@RG\tID:rg1\tSM:cram_sample",
+            ]
+            records = []
+            uid = 0
+            # 100 reads on chr1 (exact match, GC=0.5) and 100 reads on chr2 (1 mismatch -> err=0.1, GC=0.9)
+            for i in range(100):
+                pos = i * 40 + 1
+                subseq = chr1_seq[pos - 1: pos - 1 + 10]
+                records.append(
+                    f"A01:1:FC1:C{uid}:1:1:1\t99\tchr1\t{pos}\t60\t10M\t=\t{pos}\t10\t{subseq}\tIIIIIIIIII\tRG:Z:rg1\tNM:i:0"
+                )
+                uid += 1
+            for i in range(100):
+                pos = i * 40 + 1
+                # Replace first G with A -> 1 SNV (NM=1, GC=9/10=0.9)
+                subseq = "A" + chr2_seq[pos: pos - 1 + 10]
+                records.append(
+                    f"A01:1:FC1:C{uid}:1:1:1\t99\tchr2\t{pos}\t60\t10M\t=\t{pos}\t10\t{subseq}\tIIIIIIIIII\tRG:Z:rg1\tNM:i:1"
+                )
+                uid += 1
+            # Plus 10 reads on chrM (should be excluded by canonical contig filter)
+            for i in range(10):
+                pos = i * 40 + 1
+                subseq = chrM_seq[pos - 1: pos - 1 + 10]
+                records.append(
+                    f"A01:1:FC1:M{i}:1:1:1\t0\tchrM\t{pos}\t60\t10M\t*\t0\t0\t{subseq}\tIIIIIIIIII\tRG:Z:rg1\tNM:i:0"
+                )
+
+            sam.write_text("\n".join(header + records) + "\n")
+            subprocess.run(
+                [samtools_bin(), "view", "-C", "-T", str(ref), "-o", str(cram), str(sam)],
+                check=True, capture_output=True,
+            )
+            subprocess.run([samtools_bin(), "index", str(cram)],
+                           check=True, capture_output=True)
+
+            # 1) Full CRAM (-s -1): should read exact 200 canonical reads
+            p_all = root / "cram_all"
+            r_all = subprocess.run(
+                [qrs_bin(), "--bam", str(cram), "--fasta", str(ref), "--subset", "-1",
+                 "--write_read_gc", "--write_run_stats", "--out", str(p_all)],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(r_all.returncode, 0, r_all.stdout + r_all.stderr)
+            with (root / "cram_all.GC_stats/cram_sample.GC_stats.tsv").open() as handle:
+                gc_all = list(csv.DictReader(handle, delimiter="\t"))
+            self.assertEqual(len(gc_all), 200)
+            with (root / "cram_all.read_stats.tsv").open() as handle:
+                row_all = list(csv.DictReader(handle, delimiter="\t"))[0]
+            self.assertAlmostEqual(float(row_all["MEAN_READ_GC_PERC"]), 0.7, places=4)
+            self.assertAlmostEqual(float(row_all["MEAN_ERROR_RATE"]), 0.05, places=4)
+            self.assertAlmostEqual(float(row_all["PROPER_PAIR_RATE"]), 1.0, places=4)
+
+            # 2) Subsampled CRAM (-s 80): exact 80 distinct canonical reads
+            p_sub = root / "cram_sub"
+            r_sub = subprocess.run(
+                [qrs_bin(), "--bam", str(cram), "--fasta", str(ref), "--subset", "80",
+                 "--write_read_gc", "--write_run_stats", "--out", str(p_sub)],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(r_sub.returncode, 0, r_sub.stdout + r_sub.stderr)
+            with (root / "cram_sub.GC_stats/cram_sample.GC_stats.tsv").open() as handle:
+                gc_sub = list(csv.DictReader(handle, delimiter="\t"))
+            self.assertEqual(len(gc_sub), 80)
+            with (root / "cram_sub.per_sample_run.tsv").open() as handle:
+                run_sub = list(csv.DictReader(handle, delimiter="\t"))[0]
+            self.assertEqual(int(run_sub["N_LANES"]), 80)
+
+            # 3) CRAM with reads only on non-canonical chrM -> 0 mapped reads on canonical contigs
+            sam_empty = root / "empty.sam"
+            cram_empty = root / "empty.cram"
+            sam_empty.write_text("\n".join(header + records[-10:]) + "\n")
+            subprocess.run(
+                [samtools_bin(), "view", "-C", "-T", str(ref), "-o", str(cram_empty), str(sam_empty)],
+                check=True, capture_output=True,
+            )
+            subprocess.run([samtools_bin(), "index", str(cram_empty)],
+                           check=True, capture_output=True)
+            p_emp = root / "cram_emp"
+            r_emp = subprocess.run(
+                [qrs_bin(), "--bam", str(cram_empty), "--fasta", str(ref), "--subset", "50",
+                 "--out", str(p_emp)],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(r_emp.returncode, 0, r_emp.stdout + r_emp.stderr)
+            self.assertIn("Mapped reads: 0", r_emp.stdout)
+            with (root / "cram_emp.read_stats.tsv").open() as handle:
+                rows_emp = list(csv.DictReader(handle, delimiter="\t"))
+            self.assertEqual(len(rows_emp), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

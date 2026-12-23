@@ -1,4 +1,5 @@
 import hts
+from hts/private/hts_concat import BGZF, bgzf_open, bgzf_getline, bgzf_close, hts_itr_t, hts_idx_get_stat, sam_itr_queryi, hts_itr_next, hts_itr_destroy, hts_set_threads
 import re
 import strutils
 import qrs/arg_parse
@@ -13,7 +14,7 @@ import math
 import random
 from os import createDir, walkPattern, fileExists
 
-const VERSION = "0.2.1"
+const VERSION = "0.2.2"
 const READNAMEIDX = (inst: 0, run: 1, flow: 2, lane: 3)
 const TARGET_BAM_WINDOWS = 500
 
@@ -21,6 +22,24 @@ type UnreadSpan = tuple
     lo: int
     skip_at_lo: int
     hi: int
+
+type TargetUnreadSpan = tuple
+    tid: int
+    span: UnreadSpan
+
+type CraiSlice = tuple
+    start0: int
+    span: int
+    nbytes: int64
+
+type XamIter = object
+    bam: Bam
+    rec: Record
+    qiter: ptr hts_itr_t
+    bgzfPtr: ptr BGZF
+    tid: int
+    start: int
+    stop: int
 
 type SampleStats = object
     is_fastq: bool
@@ -80,6 +99,108 @@ proc expandInputPaths(inputs: seq[string]): seq[string] =
         else:
             result.add(pat)
 
+proc initXamIter(bam: Bam, rec: Record, tid: int, start: int, stop: int): XamIter {.inline.} =
+    result.bam = bam
+    result.rec = rec
+    result.qiter = sam_itr_queryi(bam.idx, cint(tid), cint(start), cint(stop))
+    result.bgzfPtr = if bam.hts.is_bgzf != 0'u32: bam.hts.fp.bgzf else: nil
+    result.tid = tid
+    result.start = start
+    result.stop = stop
+
+proc close(it: var XamIter) {.inline.} =
+    if it.qiter != nil:
+        hts_itr_destroy(it.qiter)
+        it.qiter = nil
+
+proc next(it: var XamIter, outRec: var Record): bool {.inline.} =
+    if it.qiter == nil:
+        return false
+    let slen = hts_itr_next(it.bgzfPtr, it.qiter, it.rec.b, it.bam.hts)
+    if slen >= 0:
+        outRec = it.rec
+        return true
+    if slen < -1:
+        it.close()
+        log("ERROR", fmt"Error ({slen}) decoding alignment record in tid {it.tid}:{it.start}-{it.stop}. For CRAM files, ensure the reference FASTA is available via --fasta or REF_PATH/REF_CACHE.")
+        quit QuitFailure
+    return false
+
+proc findCraiPath(inbam: string): string =
+    if "##idx##" in inbam:
+        let parts = inbam.split("##idx##")
+        if parts.len == 2 and fileExists(parts[1]):
+            return parts[1]
+    let basePath = if "##idx##" in inbam: inbam.split("##idx##")[0] else: inbam
+    if fileExists(basePath & ".crai"):
+        return basePath & ".crai"
+    if basePath.toLowerAscii().endsWith(".cram"):
+        let alt = basePath[0 ..< basePath.len - 5] & ".crai"
+        if fileExists(alt):
+            return alt
+    return ""
+
+proc loadCraiMetadata(
+    craiPath: string,
+    targets: seq[Target],
+    slicesOut: var seq[seq[CraiSlice]],
+    bytesOut: var seq[int64],
+    hasMultiRef: var bool
+): tuple[ok: bool, totalSlices: int] =
+    slicesOut = newSeq[seq[CraiSlice]](targets.len)
+    bytesOut = newSeq[int64](targets.len)
+    hasMultiRef = false
+    if craiPath.len == 0:
+        return (false, 0)
+
+    var tidToIdx: Table[int, int]
+    for i, t in targets:
+        tidToIdx[t.tid] = i
+
+    let fp = bgzf_open(cstring(craiPath), "r")
+    if fp == nil:
+        return (false, 0)
+    var kstr = kstring_t(l: 0, m: 0, s: nil)
+    defer:
+        if kstr.s != nil:
+            free(kstr.s)
+        discard bgzf_close(fp)
+
+    var nSlices = 0
+    var rlen = bgzf_getline(fp, cint(10), addr kstr)
+    while rlen >= 0:
+        if kstr.l > 0:
+            let line = $kstr.s
+            let cols = line.strip().split('\t')
+            if cols.len >= 6:
+                try:
+                    let seqId = parseInt(cols[0])
+                    if seqId == -2:
+                        hasMultiRef = true
+                        inc nSlices
+                    elif seqId in tidToIdx:
+                        let idx = tidToIdx[seqId]
+                        let alnStart1 = parseBiggestInt(cols[1])
+                        let alnSpan = parseBiggestInt(cols[2])
+                        let sliceBytes = parseBiggestInt(cols[5])
+                        let start0 = int(max(0'i64, alnStart1 - 1'i64))
+                        let spanInt = int(max(1'i64, min(alnSpan, int64(high(int)))))
+                        let nbytes = max(1'i64, sliceBytes)
+                        slicesOut[idx].add((start0: start0, span: spanInt, nbytes: nbytes))
+                        bytesOut[idx] += nbytes
+                        inc nSlices
+                except ValueError:
+                    discard
+        rlen = bgzf_getline(fp, cint(10), addr kstr)
+
+    if rlen < -1:
+        return (false, 0)
+
+    for i in 0..<slicesOut.len:
+        if slicesOut[i].len > 1:
+            slicesOut[i].sort(proc(a, b: CraiSlice): int = cmp(a.start0, b.start0))
+    return (true, nSlices)
+
 proc computeCigarStats(r: Record): tuple[is_aligned: bool, error_rate: float, indels: int] {.inline.} =
     if r.flag.unmapped:
         return (false, 0.0, 0)
@@ -114,7 +235,7 @@ proc computeCigarStats(r: Record): tuple[is_aligned: bool, error_rate: float, in
     let edit_dist = if nm_opt.isSome: max(0, nm_opt.get) else: (cigar_diffs + ins_bases + del_bases)
     result = (true, edit_dist.float / aligned_qlen.float, indels)
 
-proc openFastq(r: var FastqReader, path: string) =
+proc openFastq(r: var FastqReader, path: string, nthreads: int = 1) =
     r.path = path
     r.eof = false
     if not fileExists(path):
@@ -124,6 +245,8 @@ proc openFastq(r: var FastqReader, path: string) =
     if r.fp == nil:
         log("ERROR", fmt"Unable to open FASTQ file: {path}")
         quit QuitFailure
+    if nthreads > 1:
+        discard hts_set_threads(r.fp, cint(nthreads))
 
 proc closeFastq(r: var FastqReader) =
     if r.hdr.s != nil:
@@ -257,26 +380,34 @@ proc save_run_stats(x: OrderedTable[string, SampleStats], outprefix: string) =
 
         persample_out.write(&"{sid}\t{run_set.len}\t{flow_set.len}\t{n_lanes}\n")
 
-proc allocateTargetQuotas(mappedCounts: seq[int], totalMapped: int, maxReads: int): seq[int] =
-    let k = mappedCounts.len
+proc allocateTargetQuotas(weights: seq[int64], caps: seq[int], hasCaps: bool, maxReads: int): seq[int] =
+    let k = weights.len
     result = newSeq[int](k)
-    if k == 0 or totalMapped <= 0 or maxReads <= 0:
+    if k == 0 or maxReads <= 0:
         return
+    var totalWeight: int64 = 0
+    for w in weights:
+        if w > 0:
+            totalWeight += w
+    if totalWeight <= 0:
+        return
+
     var remainders = newSeq[tuple[frac: float, idx: int]](k)
     var assigned = 0
     for i in 0..<k:
-        if mappedCounts[i] <= 0:
+        if weights[i] <= 0:
             remainders[i] = (0.0, i)
             continue
-        let exact = maxReads.float * (mappedCounts[i].float / totalMapped.float)
-        let q = min(mappedCounts[i], int(floor(exact)))
+        let exact = maxReads.float * (weights[i].float / totalWeight.float)
+        var q = int(floor(exact))
+        if hasCaps:
+            q = min(caps[i], q)
         result[i] = q
         assigned += q
         remainders[i] = (exact - floor(exact), i)
 
     var rem = maxReads - assigned
     if rem > 0:
-        # Shuffle before sorting by fractional remainder to break ties randomly
         shuffle(remainders)
         remainders.sort(proc(a, b: tuple[frac: float, idx: int]): int = cmp(b.frac, a.frac))
         while rem > 0:
@@ -285,7 +416,9 @@ proc allocateTargetQuotas(mappedCounts: seq[int], totalMapped: int, maxReads: in
                 if rem == 0:
                     break
                 let idx = item.idx
-                if result[idx] < mappedCounts[idx]:
+                if weights[idx] <= 0:
+                    continue
+                if (not hasCaps) or (result[idx] < caps[idx]):
                     inc result[idx]
                     dec rem
                     progressed = true
@@ -346,11 +479,37 @@ proc streamBamRecordDirect(
         gcFile.write(&"{sdata.gc_written_idx}\t{gc_perc.formatFloat(precision = 4)}\n")
         inc sdata.gc_written_idx
 
-proc processBamInputs(bamInputs: seq[string], max_reads: int, write_gc: bool, write_run: bool, outprefix: string, samplemeta: var OrderedTable[string, SampleStats]) =
+proc hasAnyMappedOnTargets(b: Bam, targets: seq[Target], craiSlices: seq[seq[CraiSlice]], usedCrai: bool, hasMultiRef: bool): bool =
+    var probeRec = NewRecord(b.hdr)
+    var r: Record
+    for i, t in targets:
+        if usedCrai and (not hasMultiRef) and craiSlices[i].len == 0:
+            continue
+        var it = initXamIter(b, probeRec, t.tid, 0, max(1, int(t.length)))
+        defer: it.close()
+        while it.next(r):
+            if not r.flag.unmapped:
+                return true
+    return false
+
+proc processBamInputs(
+    bamInputs: seq[string],
+    fastaPath: string,
+    nthreads: int,
+    max_reads: int,
+    write_gc: bool,
+    write_run: bool,
+    outprefix: string,
+    samplemeta: var OrderedTable[string, SampleStats]
+) =
     let bamPaths = expandInputPaths(bamInputs)
     let gcOutdir = fmt"{outprefix}.GC_stats"
     if write_gc:
         createDir(gcOutdir)
+
+    if fastaPath.len > 0 and not fileExists(fastaPath):
+        log("ERROR", fmt"Reference FASTA file not found: {fastaPath}")
+        quit QuitFailure
 
     var
         b: Bam
@@ -359,21 +518,51 @@ proc processBamInputs(bamInputs: seq[string], max_reads: int, write_gc: bool, wr
         gcInitialized: HashSet[string]
 
     let reg_exp = re"(chr){0,1}[0-9X]+$"
+    let htsThreads = if nthreads > 1: nthreads else: 0
+    let faiArg: cstring = if fastaPath.len > 0: cstring(fastaPath) else: nil
 
     for inbam in bamPaths:
         echo fmt"Start reading {inbam}"
-        if not open(b, cstring(inbam), index = true):
+        if not open(b, cstring(inbam), threads = htsThreads, fai = faiArg, index = true):
             log("ERROR", fmt"Failed to open BAM/CRAM (or its index): {inbam}")
             quit QuitFailure
 
+        if b.hts.is_cram != 0'u32:
+            if write_run:
+                discard b.set_fields(SAM_QNAME, SAM_FLAG, SAM_RNAME, SAM_POS, SAM_MAPQ, SAM_CIGAR, SAM_SEQ, SAM_QUAL, SAM_AUX)
+            else:
+                discard b.set_fields(SAM_FLAG, SAM_RNAME, SAM_POS, SAM_MAPQ, SAM_CIGAR, SAM_SEQ, SAM_QUAL, SAM_AUX)
+
         let targets = b.hdr.targets.filterIt(it.name.match(reg_exp))
         var
+            hasIdxStats = (targets.len == 0)
             n_mapped = 0
             target_mapped = newSeq[int](targets.len)
+            craiSlices: seq[seq[CraiSlice]]
+            craiBytes: seq[int64]
+            craiHasMultiRef = false
+            craiTotalSlices = 0
+            usedCrai = false
+
         for i, t in targets:
-            let m = b.idx.stats(t.tid).mapped.int
-            target_mapped[i] = m
-            n_mapped += m
+            var mappedU: uint64 = 0
+            var unmappedU: uint64 = 0
+            let stRet = hts_idx_get_stat(b.idx, cint(t.tid), addr mappedU, addr unmappedU)
+            if stRet == 0:
+                hasIdxStats = true
+                target_mapped[i] = int(mappedU)
+                n_mapped += int(mappedU)
+
+        var hasMappedReads = false
+        if hasIdxStats:
+            hasMappedReads = (n_mapped > 0)
+        else:
+            let craiPath = findCraiPath(inbam)
+            if craiPath.len > 0:
+                let craiRes = loadCraiMetadata(craiPath, targets, craiSlices, craiBytes, craiHasMultiRef)
+                usedCrai = craiRes.ok
+                craiTotalSlices = craiRes.totalSlices
+            hasMappedReads = hasAnyMappedOnTargets(b, targets, craiSlices, usedCrai, craiHasMultiRef)
 
         var rg_def: Table[string, string]
         var sample_ids: HashSet[string]
@@ -391,7 +580,14 @@ proc processBamInputs(bamInputs: seq[string], max_reads: int, write_gc: bool, wr
                     rg_def[tag_tb["ID"]] = tag_tb["SM"]
 
         echo "=== BAM INFO ==="
-        echo fmt"Mapped reads: {n_mapped}"
+        if hasIdxStats:
+            echo fmt"Mapped reads: {n_mapped}"
+        elif not hasMappedReads:
+            echo "Mapped reads: 0"
+        elif usedCrai and craiTotalSlices > 0:
+            echo fmt"Mapped reads: indexed CRAM ({craiTotalSlices} canonical slices in .crai)"
+        else:
+            echo "Mapped reads: indexed CRAM (.crai)"
         for key, val in rg_def.pairs():
             echo fmt"RG: {key}, Sample: {val}"
             sample_ids.incl(val)
@@ -421,7 +617,7 @@ proc processBamInputs(bamInputs: seq[string], max_reads: int, write_gc: bool, wr
                 gcFile = open(gcPath, fmAppend)
             gcOpen = true
 
-        if n_mapped == 0:
+        if not hasMappedReads:
             echo fmt"WARNING: No mapped reads found in {inbam}"
             if gcOpen:
                 gcFile.close()
@@ -432,34 +628,70 @@ proc processBamInputs(bamInputs: seq[string], max_reads: int, write_gc: bool, wr
             t0 = cpuTime()
             n = 0
             interval = 100000
+            qrec = NewRecord(b.hdr)
+            r: Record
 
         template sdata(): var SampleStats = samplemeta[mysample]
 
-        if max_reads == -1 or n_mapped <= max_reads:
+        if max_reads == -1 or (hasIdxStats and n_mapped <= max_reads):
             for i, t in targets:
-                if target_mapped[i] <= 0:
+                if hasIdxStats and target_mapped[i] <= 0:
                     continue
-                for r in b.query(t.tid, 0, int(t.length)):
+                if (not hasIdxStats) and usedCrai and (not craiHasMultiRef) and craiSlices[i].len == 0:
+                    continue
+                var it = initXamIter(b, qrec, t.tid, 0, max(1, int(t.length)))
+                defer: it.close()
+                while it.next(r):
                     if r.flag.unmapped:
                         continue
                     streamBamRecordDirect(sdata, r, read_seq, b_quals, n, interval, t0, write_run, gcOpen, gcFile)
         else:
-            let quotas = allocateTargetQuotas(target_mapped, n_mapped, max_reads)
+            var weights = newSeq[int64](targets.len)
+            if hasIdxStats:
+                for i in 0..<targets.len:
+                    weights[i] = int64(target_mapped[i])
+            else:
+                var sumCraiBytes: int64 = 0
+                if usedCrai and not craiHasMultiRef:
+                    for bval in craiBytes:
+                        sumCraiBytes += bval
+                if sumCraiBytes > 0:
+                    weights = craiBytes
+                else:
+                    for i, t in targets:
+                        weights[i] = int64(max(1, int(t.length)))
+
+            let quotas = allocateTargetQuotas(weights, target_mapped, hasIdxStats, max_reads)
+            let totalTargetWindows =
+                if hasIdxStats: TARGET_BAM_WINDOWS
+                else: clamp(max_reads div 2500, 50, TARGET_BAM_WINDOWS)
+
+            var
+                carryShortfall = 0
+                spareGaps: seq[TargetUnreadSpan]
+
             for i, t in targets:
-                let quota = quotas[i]
-                if quota <= 0:
+                let quota = quotas[i] + carryShortfall
+                if quota <= 0 or weights[i] <= 0:
                     continue
+                carryShortfall = 0
+
                 let chromLen = max(1, int(t.length))
-                if quota >= target_mapped[i]:
-                    for r in b.query(t.tid, 0, chromLen):
+                if hasIdxStats and quota >= target_mapped[i]:
+                    var it = initXamIter(b, qrec, t.tid, 0, chromLen)
+                    defer: it.close()
+                    while it.next(r):
                         if r.flag.unmapped:
                             continue
                         streamBamRecordDirect(sdata, r, read_seq, b_quals, n, interval, t0, write_run, gcOpen, gcFile)
                     continue
 
-                let maxWinForTarget = min(quota, chromLen)
-                let desiredWin = int(round(TARGET_BAM_WINDOWS.float * (quota.float / max_reads.float)))
-                let nWin = clamp(desiredWin, 1, maxWinForTarget)
+                let useSliceAnchors = (not hasIdxStats) and usedCrai and (not craiHasMultiRef) and (craiSlices[i].len > 0)
+                let maxWinForTarget =
+                    if useSliceAnchors: min(quota, craiSlices[i].len)
+                    else: min(quota, chromLen)
+                let desiredWin = int(round(totalTargetWindows.float * (quota.float / max_reads.float)))
+                let nWin = clamp(desiredWin, 1, max(1, maxWinForTarget))
                 let basePerWin = quota div nWin
                 let remPerWin = quota mod nWin
 
@@ -467,15 +699,25 @@ proc processBamInputs(bamInputs: seq[string], max_reads: int, write_gc: bool, wr
                     collected = 0
                     cursorPos: int64 = -1
                     cursorPosCount = 0
+                    hitChromEof = false
                     unreadGaps: seq[UnreadSpan]
 
                 for w in 0..<nWin:
                     let winQuota = basePerWin + (if w < remPerWin: 1 else: 0)
                     if winQuota <= 0:
                         continue
-                    let segLo = int((int64(w) * int64(chromLen)) div int64(nWin))
-                    let segHi = max(segLo, int(((int64(w + 1) * int64(chromLen)) div int64(nWin)) - 1))
-                    let winStart = if segHi > segLo: segLo + rand(segHi - segLo) else: segLo
+
+                    var winStart: int
+                    if useSliceAnchors:
+                        let nSlices = craiSlices[i].len
+                        let sLo = (w * nSlices) div nWin
+                        let sHi = max(sLo, ((w + 1) * nSlices) div nWin - 1)
+                        let sIdx = if sHi > sLo: sLo + rand(sHi - sLo) else: sLo
+                        winStart = clamp(craiSlices[i][sIdx].start0, 0, chromLen - 1)
+                    else:
+                        let segLo = int((int64(w) * int64(chromLen)) div int64(nWin))
+                        let segHi = max(segLo, int(((int64(w + 1) * int64(chromLen)) div int64(nWin)) - 1))
+                        winStart = if segHi > segLo: segLo + rand(segHi - segLo) else: segLo
 
                     var queryPos: int
                     var skipSamePos: int
@@ -492,45 +734,113 @@ proc processBamInputs(bamInputs: seq[string], max_reads: int, write_gc: bool, wr
                         skipSamePos = cursorPosCount
 
                     if queryPos >= chromLen:
+                        hitChromEof = true
                         break
 
                     var gotInWin = 0
-                    for r in b.query(t.tid, queryPos, chromLen):
-                        if r.flag.unmapped:
-                            continue
-                        if r.start < int64(queryPos):
-                            continue
-                        if r.start == int64(queryPos) and skipSamePos > 0:
-                            dec skipSamePos
-                            continue
+                    block winQuery:
+                        var it = initXamIter(b, qrec, t.tid, queryPos, chromLen)
+                        defer: it.close()
+                        while it.next(r):
+                            if r.flag.unmapped:
+                                continue
+                            if r.start < int64(queryPos):
+                                continue
+                            if r.start == int64(queryPos) and skipSamePos > 0:
+                                dec skipSamePos
+                                continue
 
-                        streamBamRecordDirect(sdata, r, read_seq, b_quals, n, interval, t0, write_run, gcOpen, gcFile)
-                        if r.start == cursorPos:
-                            inc cursorPosCount
-                        else:
-                            cursorPos = r.start
-                            cursorPosCount = 1
-                        inc gotInWin
-                        inc collected
-                        if gotInWin == winQuota:
-                            break
+                            streamBamRecordDirect(sdata, r, read_seq, b_quals, n, interval, t0, write_run, gcOpen, gcFile)
+                            if r.start == cursorPos:
+                                inc cursorPosCount
+                            else:
+                                cursorPos = r.start
+                                cursorPosCount = 1
+                            inc gotInWin
+                            inc collected
+                            if gotInWin == winQuota:
+                                break
 
                     if gotInWin < winQuota:
-                        # Reached the end of mapped reads on this chromosome
+                        hitChromEof = true
                         cursorPos = int64(chromLen)
                         cursorPosCount = 0
                         break
 
-                # Backfill any shortfall from untouched genomic intervals in random order
+                if (not hitChromEof) and cursorPos < int64(chromLen):
+                    if cursorPos < 0:
+                        unreadGaps.add((lo: 0, skip_at_lo: 0, hi: chromLen))
+                    else:
+                        unreadGaps.add((lo: int(cursorPos), skip_at_lo: cursorPosCount, hi: chromLen))
+
                 if collected < quota and unreadGaps.len > 0:
                     shuffle(unreadGaps)
-                    for gap in unreadGaps:
-                        if collected >= quota:
-                            break
+                    var gapIdx = 0
+                    while gapIdx < unreadGaps.len and collected < quota:
+                        let gap = unreadGaps[gapIdx]
+                        inc gapIdx
                         if gap.lo >= gap.hi:
                             continue
                         var skipAtLo = gap.skip_at_lo
-                        for r in b.query(t.tid, gap.lo, gap.hi):
+                        var lastGapPos: int64 = -1
+                        var lastGapPosCount = 0
+                        var finishedGap = true
+                        block backfillQuery:
+                            var it = initXamIter(b, qrec, t.tid, gap.lo, gap.hi)
+                            defer: it.close()
+                            while it.next(r):
+                                if r.flag.unmapped:
+                                    continue
+                                if r.start < int64(gap.lo):
+                                    continue
+                                if r.start >= int64(gap.hi):
+                                    break
+                                if r.start == int64(gap.lo) and skipAtLo > 0:
+                                    dec skipAtLo
+                                    continue
+
+                                streamBamRecordDirect(sdata, r, read_seq, b_quals, n, interval, t0, write_run, gcOpen, gcFile)
+                                if r.start == lastGapPos:
+                                    inc lastGapPosCount
+                                else:
+                                    lastGapPos = r.start
+                                    lastGapPosCount = 1
+                                inc collected
+                                if collected == quota:
+                                    finishedGap = false
+                                    let newSkip =
+                                        if lastGapPos == int64(gap.lo): gap.skip_at_lo + lastGapPosCount
+                                        else: lastGapPosCount
+                                    if int(lastGapPos) < gap.hi:
+                                        spareGaps.add((tid: t.tid, span: (lo: int(lastGapPos), skip_at_lo: newSkip, hi: gap.hi)))
+                                    break
+                        discard finishedGap
+
+                    while gapIdx < unreadGaps.len:
+                        if unreadGaps[gapIdx].lo < unreadGaps[gapIdx].hi:
+                            spareGaps.add((tid: t.tid, span: unreadGaps[gapIdx]))
+                        inc gapIdx
+                elif not hasIdxStats:
+                    for gap in unreadGaps:
+                        if gap.lo < gap.hi:
+                            spareGaps.add((tid: t.tid, span: gap))
+
+                if (not hasIdxStats) and collected < quota:
+                    carryShortfall = quota - collected
+
+            if (not hasIdxStats) and carryShortfall > 0 and spareGaps.len > 0:
+                shuffle(spareGaps)
+                for item in spareGaps:
+                    if carryShortfall <= 0:
+                        break
+                    let gap = item.span
+                    if gap.lo >= gap.hi:
+                        continue
+                    var skipAtLo = gap.skip_at_lo
+                    block topupQuery:
+                        var it = initXamIter(b, qrec, item.tid, gap.lo, gap.hi)
+                        defer: it.close()
+                        while it.next(r):
                             if r.flag.unmapped:
                                 continue
                             if r.start < int64(gap.lo):
@@ -542,10 +852,11 @@ proc processBamInputs(bamInputs: seq[string], max_reads: int, write_gc: bool, wr
                                 continue
 
                             streamBamRecordDirect(sdata, r, read_seq, b_quals, n, interval, t0, write_run, gcOpen, gcFile)
-                            inc collected
-                            if collected == quota:
+                            dec carryShortfall
+                            if carryShortfall == 0:
                                 break
 
+        echo fmt"Reads sampled from {inbam}: {n}"
         if gcOpen:
             gcFile.close()
         b.close()
@@ -587,7 +898,17 @@ proc streamFastqRecordDirect(sdata: var SampleStats, r: FastqReader, write_run: 
         gcFile.write(&"{sdata.gc_written_idx}\t{gc_perc.formatFloat(precision = 4)}\n")
         inc sdata.gc_written_idx
 
-proc processFastqInputs(fq1Path: string, fq2Path: string, sampleArg: string, max_reads: int, write_gc: bool, write_run: bool, outprefix: string, samplemeta: var OrderedTable[string, SampleStats]) =
+proc processFastqInputs(
+    fq1Path: string,
+    fq2Path: string,
+    sampleArg: string,
+    nthreads: int,
+    max_reads: int,
+    write_gc: bool,
+    write_run: bool,
+    outprefix: string,
+    samplemeta: var OrderedTable[string, SampleStats]
+) =
     let isPaired = fq2Path.len > 0
     let mysample = if sampleArg.len > 0: sampleArg else: deriveSampleName(fq1Path)
 
@@ -602,10 +923,10 @@ proc processFastqInputs(fq1Path: string, fq2Path: string, sampleArg: string, max
 
     var fq1: FastqReader
     var fq2: FastqReader
-    openFastq(fq1, fq1Path)
+    openFastq(fq1, fq1Path, nthreads)
     defer: closeFastq(fq1)
     if isPaired:
-        openFastq(fq2, fq2Path)
+        openFastq(fq2, fq2Path, nthreads)
     defer:
         if isPaired:
             closeFastq(fq2)
@@ -745,13 +1066,14 @@ proc main*() =
 
     let max_reads = parseInt(opts.subset)
     let minq = parseInt(opts.minq)
+    let nthreads = parseInt(opts.threads)
     let start_time = cpuTime()
     var samplemeta: OrderedTable[string, SampleStats]
 
     if opts.bam.len > 0:
-        processBamInputs(opts.bam, max_reads, opts.write_read_gc, opts.write_run_stats, opts.out, samplemeta)
+        processBamInputs(opts.bam, opts.fasta, nthreads, max_reads, opts.write_read_gc, opts.write_run_stats, opts.out, samplemeta)
     else:
-        processFastqInputs(opts.fastq1, opts.fastq2, opts.sample, max_reads, opts.write_read_gc, opts.write_run_stats, opts.out, samplemeta)
+        processFastqInputs(opts.fastq1, opts.fastq2, opts.sample, nthreads, max_reads, opts.write_read_gc, opts.write_run_stats, opts.out, samplemeta)
 
     echo "=== SAVING OUTPUT STATS ==="
     var t0 = cpuTime()

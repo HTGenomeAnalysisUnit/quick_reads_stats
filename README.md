@@ -11,12 +11,14 @@ Usage:
 Options:
   -h, --help
   -b, --bam=BAM              Input BAM/CRAM file(s). Can be repeated or use glob patterns
+  -f, --fasta=FASTA          Optional reference FASTA file for CRAM decoding
   -1, --fastq1=FASTQ1        Input R1 (or single-end) FASTQ(.gz) file
   -2, --fastq2=FASTQ2        Optional input R2 FASTQ(.gz) file for paired-end reads
   -n, --sample=SAMPLE        Sample name for FASTQ input (default: derived from --fastq1 filename)
   -o, --out=OUT              Output file prefix (default: QuickRunStats)
   -s, --subset=SUBSET        Read only N random reads per sample. Use -1 for all reads (default: 1000000)
   -q, --minq=MINQ            Min base quality for stats reporting (default: 30)
+  -t, --threads=THREADS      Number of decompression threads (default: 1)
   --write_read_gc            Write per-read GC statistics (disabled by default)
   --write_run_stats          Write run details and per-sample run summary (disabled by default)
 ```
@@ -25,7 +27,7 @@ Options:
 
 `qrs` subsets `N` random reads from input BAM/CRAM file(s) (`--bam`) or FASTQ/FASTQ.gz file(s) (`--fastq1` and optional `--fastq2`) and reports essential read-level and alignment statistics:
 
-- **BAM/CRAM mode (`--bam`)**: Samples `N` reads across canonical chromosomes (`(chr)?[0-9X]+`) via stratified multi-window index jumps weighted by per-chromosome mapped read counts, computing read length, base quality, mapping quality, duplication rate, proper-pair rate, GC content, and CIGAR-based per-read error rate and indel event count. Sample names are extracted from `@RG` (`SM`) header tags.
+- **BAM/CRAM mode (`--bam` [`--fasta`])**: Samples `N` reads across canonical chromosomes (`(chr)?[0-9X]+`) via stratified multi-window index jumps weighted by per-chromosome mapped read counts (`.bai`/`.csi`) or `.crai` slice sizes (for CRAMs), computing read length, base quality, mapping quality, duplication rate, proper-pair rate, GC content, and CIGAR-based per-read error rate and indel event count. Sample names are extracted from `@RG` (`SM`) header tags.
 - **FASTQ mode (`--fastq1` [`--fastq2`])**: Samples `N` random reads uniformly across uncompressed or gzip/bgzip-compressed FASTQ file(s) via 1-pass reservoir sampling (or streams all reads when `-s -1`), computing read length, base quality, GC content, and — when `--fastq2` is provided — the fraction of reads having a mate pair (`PROPER_PAIR_RATE`). Alignment-only metrics are reported as `NA`.
 
 ## Output
@@ -91,5 +93,5 @@ docker run --rm qrs --help
 You can use the prebuilt Docker image from GitHub Container Registry:
 
 ```bash
-docker run --rm ghcr.io/htgenomeanalysisunit/quick_reads_stats:v0.2.1 --help
+docker run --rm ghcr.io/htgenomeanalysisunit/quick_reads_stats:v0.2.2 --help
 ```
